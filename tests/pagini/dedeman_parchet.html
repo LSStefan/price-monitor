@@ -1,0 +1,21 @@
+<html><body>
+<div class="produse-similare">
+  <span data-price-amount="55" data-price-type="finalPrice">55,00 lei</span>
+</div>
+<div itemprop="priceSpecification" itemscope itemtype="https://schema.org/UnitPriceSpecification">
+  <!-- pret pe metru patrat -->
+  <meta itemprop="price" content="27.90" />
+</div>
+<div class="price-box" data-role="priceBox">
+  <div class="price-offer-wrapper" itemprop="offers" itemscope itemtype="https://schema.org/Offer">
+    <!-- pret pe pachet: acesta este cel corect -->
+    <meta itemprop="price" content="81.50" />
+    <meta itemprop="priceCurrency" content="RON" />
+    <div itemprop="priceSpecification" itemscope itemtype="https://schema.org/UnitPriceSpecification">
+      <!-- pret vechi -->
+      <meta itemprop="price" content="87.34" />
+      <meta itemprop="priceType" content="StrikethroughPrice" />
+    </div>
+  </div>
+</div>
+</body></html>

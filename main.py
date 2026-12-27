@@ -1,8 +1,9 @@
-from playwright.sync_api import sync_playwright
 from database import init_db, SessionLocal, Product, ProductListing, PriceHistory
-from scraper import scrape_product_price, get_store_info, auto_find_product_url, SEARCH_CONFIGS
+from scraper import scrape_product_price, clean_price
+from stores import STORES, find_store
 import os
 import smtplib
+import time
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from dotenv import load_dotenv
@@ -46,140 +47,97 @@ def send_email_alert(product_name: str, price: float, store: str, url: str):
     except Exception as e:
         print(f"[EROARE] Nu s-a putut trimite emailul: {e}")
 
-def get_browser_context(playwright_instance):
-    browser = playwright_instance.chromium.launch(headless=False, slow_mo=50)
-    context = browser.new_context(
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        viewport={"width": 1920, "height": 1080}
-    )
-    return browser, context
-
-def add_product_auto(db):
-    print("\n--- ADAUGARE PRODUS (CAUTARE AUTOMATA) ---")
-    name = input("Introdu numele exact al produsului (ex: Ryzen 5 7600X): ").strip()
+def add_product(db):
+    print("\n--- ADAUGARE PRODUS ---")
+    name = input("Introdu numele produsului: ").strip()
     if not name:
         print("[EROARE] Numele nu poate fi gol.")
         return
-        
     try:
-        target_price = float(input("Introdu pretul tinta in RON (ex: 1000): ").strip())
-    except ValueError:
-        print("[EROARE] Pretul trebuie sa fie un numar valid.")
-        return
-
-    new_product = Product(name=name, target_price=target_price)
-    db.add(new_product)
-    db.commit()
-
-    print(f"\n[SEARCH] Cautam automat '{name}' pe magazinele suportate...")
-    with sync_playwright() as p:
-        browser, context = get_browser_context(p)
-        
-        for store_name in SEARCH_CONFIGS.keys():
-            print(f" -> Cautam pe [{store_name}]...")
-            found_url = auto_find_product_url(context, store_name, name)
-            
-            if found_url:
-                print(f"    [GASIT] {found_url}")
-                listing = ProductListing(
-                    product_id=new_product.id,
-                    store_name=store_name,
-                    url=found_url
-                )
-                db.add(listing)
-                db.commit()
-            else:
-                print(f"    [ INFO ] Nu am gasit un rezultat clar pe {store_name}.")
-                
-        browser.close()
-    print(f"[SUCCES] Produsul '{name}' a fost salvat in baza de date!")
-
-def add_product_manual(db):
-    print("\n--- ADAUGARE PRODUS (LINKURI MANUALE) ---")
-    name = input("Introdu numele produsului: ").strip()
-    try:
-        target_price = float(input("Introdu pretul tinta (RON): ").strip())
+        target_price = clean_price(input("Introdu pretul tinta (RON): "))
     except ValueError:
         print("[EROARE] Pret invalid.")
         return
 
-    new_product = Product(name=name, target_price=target_price)
-    db.add(new_product)
-    db.commit()
-
+    print(f"Magazine suportate: {', '.join(store.domain for store in STORES)}")
     print("Introdu linkurile produsului (lasa gol si apasa Enter cand ai terminat):")
-    while True:
-        url = input("URL magazin (sau Enter pentru iesire): ").strip()
-        if not url:
-            break
+    listings = []
+    while url := input("URL magazin (sau Enter pentru iesire): ").strip():
         try:
-            store_name, _ = get_store_info(url)
-            listing = ProductListing(product_id=new_product.id, store_name=store_name, url=url)
-            db.add(listing)
-            db.commit()
-            print(f"   [OK] Link adaugat pentru magazinul [{store_name}].")
-        except Exception as e:
+            store = find_store(url)
+        except ValueError as e:
             print(f"   [EROARE] {e}")
+            continue
+        listings.append(ProductListing(store_name=store.name, url=url))
+        print(f"   [OK] Link adaugat pentru magazinul [{store.name}].")
 
-def run_comparator(db):
+    if not listings:
+        print("[INFO] Produsul nu a fost salvat, pentru ca nu are niciun link.")
+        return
+    db.add(Product(name=name, target_price=target_price, listings=listings))
+    db.commit()
+    print(f"[SUCCES] Produsul '{name}' a fost salvat in baza de date!")
+
+def last_price(db, listing) -> float | None:
+    entry = (
+        db.query(PriceHistory)
+        .filter(PriceHistory.listing_id == listing.id)
+        .order_by(PriceHistory.id.desc())
+        .first()
+    )
+    return entry.price if entry else None
+
+def should_alert(price: float, target: float, previous: float | None) -> bool:
+    """Alerta doar cand pretul coboara sub tinta, nu la fiecare verificare cat timp ramane acolo."""
+    return price <= target and (previous is None or previous > target)
+
+def run_comparator(db, get_price=scrape_product_price, send_alert=send_email_alert, pause=2):
     products = db.query(Product).all()
     if not products:
-        print("\n[INFO] Nu ai niciun produs in baza de date. Foloseste optiunea 1 sau 2 mai intai!")
+        print("\n[INFO] Nu ai niciun produs in baza de date. Foloseste optiunea 1 mai intai!")
         return
 
-    print(f"\n[START] Analizam cea mai buna oferta pentru {len(products)} produse...\n")
-    
-    with sync_playwright() as p:
-        browser, context = get_browser_context(p)
-        
-        for product in products:
-            print("=" * 60)
-            print(f"PRODUS: {product.name} (Tinta: {product.target_price} RON)")
-            print("=" * 60)
-            
-            current_offers = []
-            for listing in product.listings:
-                print(f" -> Verificam [{listing.store_name}]...")
-                try:
-                    price = scrape_product_price(context, listing.url)
-                    
-                    history_entry = PriceHistory(listing_id=listing.id, price=price)
-                    db.add(history_entry)
-                    db.commit()
-                    
-                    current_offers.append({
-                        "store": listing.store_name,
-                        "price": price,
-                        "url": listing.url
-                    })
-                    print(f"    Pret: {price:.2f} RON")
-                except Exception as e:
-                    print(f"    [EROARE] Eroare pe {listing.store_name}: {e}")
-            
-            if current_offers:
-                current_offers.sort(key=lambda x: x["price"])
-                best = current_offers[0]
-                
-                print("\n--- CLASAMENT OFERTE ---")
-                print(f"[CASTIGATOR] Cel mai ieftin este la {best['store']}: {best['price']:.2f} RON")
-                print(f"             Link: {best['url']}")
-                
-                if len(current_offers) > 1:
-                    second = current_offers[1]
-                    diff = second["price"] - best["price"]
-                    print(f"[ECONOMIE] Economisesti {diff:.2f} RON fata de {second['store']} ({second['price']:.2f} RON)")
-                
-                if best["price"] <= product.target_price:
-                    print(f"[ALERTA] Pretul ({best['price']:.2f} RON) este SUB tinta ta de {product.target_price} RON!")
-                    send_email_alert(product.name, best["price"], best["store"], best["url"])
-                else:
-                    diff_target = best["price"] - product.target_price
-                    print(f"[INFO] Mai trebuie sa scada cu {diff_target:.2f} RON pana la tinta.")
-            else:
-                print("\n[EROARE] Nicio oferta nu a putut fi extrasa.")
-            print("\n")
-            
-        browser.close()
+    print(f"\n[START] Verificam {len(products)} produse...\n")
+    for product in products:
+        print("=" * 60)
+        print(f"PRODUS: {product.name} (Tinta: {product.target_price} RON)")
+        print("=" * 60)
+
+        current_offers = []
+        previous_prices = []
+        for listing in product.listings:
+            print(f" -> Verificam [{listing.store_name}]...")
+            try:
+                price = get_price(listing.url)
+            except Exception as e:
+                print(f"    [EROARE] {listing.store_name}: {e}")
+                continue
+
+            previous = last_price(db, listing)
+            if previous is not None:
+                previous_prices.append(previous)
+            db.add(PriceHistory(listing_id=listing.id, price=price))
+            db.commit()
+            current_offers.append({"store": listing.store_name, "price": price, "url": listing.url})
+            print(f"    Pret: {price:.2f} RON")
+            time.sleep(pause)  # nu incarcam magazinul cu cereri una dupa alta
+
+        if not current_offers:
+            print("\n[EROARE] Nicio oferta nu a putut fi extrasa.\n")
+            continue
+
+        best = min(current_offers, key=lambda offer: offer["price"])
+        print(f"\n[REZULTAT] Cel mai bun pret: {best['price']:.2f} RON la {best['store']}")
+        print(f"           Link: {best['url']}")
+
+        if should_alert(best["price"], product.target_price, min(previous_prices, default=None)):
+            print("[ALERTA] Pretul a ajuns la tinta ta!")
+            send_alert(product.name, best["price"], best["store"], best["url"])
+        elif best["price"] <= product.target_price:
+            print("[INFO] Pretul este in continuare sub tinta (alerta a fost declansata deja).")
+        else:
+            print(f"[INFO] Mai trebuie sa scada cu {best['price'] - product.target_price:.2f} RON pana la tinta.")
+        print()
 
 def delete_product(db):
     products = db.query(Product).all()
@@ -233,26 +191,23 @@ def main_menu():
     db = SessionLocal()
     
     while True:
-        print("\n================ PRICE COMPARATOR CLI ================")
-        print("1. Adauga produs nou (Cautare Automata pe magazine)")
-        print("2. Adauga produs nou (Introducere manuala de linkuri)")
-        print("3. Ruleaza comparatorul pentru produsele salvate")
-        print("4. Sterge un produs din baza de date")
-        print("5. Afiseaza produsele si istoricul preturilor")
+        print("\n================ PRICE MONITOR ================")
+        print("1. Adauga produs nou")
+        print("2. Verifica preturile produselor salvate")
+        print("3. Sterge un produs din baza de date")
+        print("4. Afiseaza produsele si istoricul preturilor")
         print("0. Iesire")
         print("======================================================")
         
-        choice = input("Alege o optiune (0-5): ").strip()
+        choice = input("Alege o optiune (0-4): ").strip()
         
         if choice == "1":
-            add_product_auto(db)
+            add_product(db)
         elif choice == "2":
-            add_product_manual(db)
-        elif choice == "3":
             run_comparator(db)
-        elif choice == "4":
+        elif choice == "3":
             delete_product(db)
-        elif choice == "5":
+        elif choice == "4":
             view_database(db)
         elif choice == "0":
             print("La revedere!")
