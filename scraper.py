@@ -37,6 +37,9 @@ def clean_price(price_text: str) -> float:
         clean_text = clean_text.replace('.', '').replace(',', '.')
     elif ',' in clean_text:
         clean_text = clean_text.replace(',', '.')
+    elif re.fullmatch(r'\d{1,3}(\.\d{3})+', clean_text):
+        # doar puncte, urmate de cate 3 cifre: separatori de mii (1.299 = 1299)
+        clean_text = clean_text.replace('.', '')
     return float(clean_text)
 
 def scrape_product_price(context: BrowserContext, url: str) -> float:
