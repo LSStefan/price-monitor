@@ -1,10 +1,15 @@
 import re
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from stores import find_store
 
 HEADERS = {"User-Agent": "price-monitor/0.1"}
+
+# reincercam doar erorile temporare, cu pauze tot mai mari (2s, 4s)
+RETRIES = Retry(total=3, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504))
 
 def clean_price(price_text: str) -> float:
     first_line = price_text.strip().split('\n')[0]
@@ -21,6 +26,8 @@ def clean_price(price_text: str) -> float:
 
 def scrape_product_price(url: str) -> float:
     store = find_store(url)
-    response = requests.get(url, headers=HEADERS, timeout=15)
+    with requests.Session() as session:
+        session.mount("https://", HTTPAdapter(max_retries=RETRIES))
+        response = session.get(url, headers=HEADERS, timeout=15)
     response.raise_for_status()
     return store.get_price(response.text)

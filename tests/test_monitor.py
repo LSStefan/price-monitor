@@ -1,10 +1,14 @@
+import os
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import main
+import monitor
+import notifier
 import scraper
-from database import Base, PriceHistory, Product, ProductListing
+from database import Base, ListingFailure, PriceHistory, Product, ProductListing, SentAlert
 from stores import find_store
 
 URL = "https://www.dedeman.ro/ro/produs/p/1"
@@ -13,11 +17,13 @@ URL_2 = "https://www.dedeman.ro/ro/produs/p/2"
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")  # baza temporara, doar in memorie
+    # implicit o baza temporara, in memorie; in GitHub Actions rulam aceleasi teste si pe PostgreSQL
+    engine = create_engine(os.getenv("TEST_DATABASE_URL") or "sqlite://")
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
     yield session
     session.close()
+    Base.metadata.drop_all(engine)
     engine.dispose()
 
 
@@ -28,8 +34,8 @@ def adauga(db, *urls, tinta=100.0):
     db.commit()
 
 
-def verifica(db, preturi):
-    """Ruleaza o verificare cu preturi date de test si intoarce alertele trimise."""
+def verifica(db, preturi, email_ok=True):
+    """Ruleaza o verificare cu preturi date de test si intoarce alertele incercate."""
     alerte = []
 
     def pret(url):
@@ -37,7 +43,11 @@ def verifica(db, preturi):
             raise preturi[url]
         return preturi[url]
 
-    main.run_comparator(db, get_price=pret, send_alert=lambda *date: alerte.append(date), pause=0)
+    def trimite(*date):
+        alerte.append(date)
+        return email_ok
+
+    monitor.check_prices(db, get_price=pret, send_alert=trimite, send_failure=trimite, pause=0)
     return alerte
 
 
@@ -49,7 +59,7 @@ def test_recunoaste_doar_magazinele_suportate():
 
 
 def test_nu_acceseaza_un_magazin_nesuportat(monkeypatch):
-    monkeypatch.setattr(scraper.requests, "get", lambda *a, **k: pytest.fail("nu trebuia accesat"))
+    monkeypatch.setattr(scraper.requests, "Session", lambda: pytest.fail("nu trebuia accesat"))
     with pytest.raises(ValueError):
         scraper.scrape_product_price("https://www.emag.ro/x")
 
@@ -90,3 +100,70 @@ def test_nu_salveaza_produs_fara_linkuri(db, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _: next(raspunsuri))
     main.add_product(db)
     assert db.query(Product).count() == 0
+
+
+def test_reincearca_alerta_daca_emailul_nu_a_plecat(db):
+    adauga(db, URL)
+    assert len(verifica(db, {URL: 90.0}, email_ok=False)) == 1
+    assert len(verifica(db, {URL: 90.0})) == 1
+    assert verifica(db, {URL: 90.0}) == []
+
+
+def test_nu_repeta_alerta_dupa_ce_magazinul_ieftin_a_cazut(db):
+    adauga(db, URL, URL_2)
+    assert len(verifica(db, {URL: 90.0, URL_2: 150.0})) == 1
+    assert verifica(db, {URL: ValueError("cazut"), URL_2: 150.0}) == []
+    assert verifica(db, {URL: 90.0, URL_2: 150.0}) == []
+
+
+def test_anunta_o_singura_data_un_link_care_nu_mai_merge(db):
+    adauga(db, URL)
+    eroare = {URL: ValueError("fara pret")}
+    assert verifica(db, eroare) == []
+    assert verifica(db, eroare) == []
+    assert verifica(db, eroare) == [("Bormasina", "TEST", URL, "fara pret")]
+    assert verifica(db, eroare) == []
+    verifica(db, {URL: 120.0})
+    assert db.query(ListingFailure).count() == 0
+
+
+def test_stergerea_produsului_sterge_si_datele_lui(db):
+    adauga(db, URL, URL_2)
+    verifica(db, {URL: 90.0, URL_2: ValueError("cazut")})
+    db.delete(db.query(Product).one())
+    db.commit()
+    for tabel in (ProductListing, PriceHistory, SentAlert, ListingFailure):
+        assert db.query(tabel).count() == 0
+
+
+@pytest.mark.parametrize("erori, cod", [(0, 0), (2, 1)])
+def test_codul_de_iesire_arata_daca_au_fost_erori(monkeypatch, erori, cod):
+    monkeypatch.setattr(main, "check_prices", lambda db: erori)
+    assert main.run_once() == cod
+
+
+def test_emailul_nu_pleaca_fara_configurare(monkeypatch):
+    for nume in ("SMTP_SERVER", "SENDER_EMAIL", "SENDER_PASSWORD", "RECEIVER_EMAIL"):
+        monkeypatch.delenv(nume, raising=False)
+    monkeypatch.setattr(notifier.smtplib, "SMTP", lambda *a, **k: pytest.fail("nu trebuia trimis"))
+    assert notifier.send_price_alert("Masa", 90.0, "DEDEMAN", URL) is False
+
+
+def test_emailul_contine_oferta_si_neutralizeaza_html(monkeypatch):
+    trimise = []
+
+    class ServerFals:
+        def __init__(self, *args, **kwargs): ...
+        def __enter__(self): return self
+        def __exit__(self, *args): ...
+        def starttls(self): ...
+        def login(self, *args): ...
+        def send_message(self, mesaj): trimise.append(mesaj)
+
+    monkeypatch.setattr(notifier.smtplib, "SMTP", ServerFals)
+    for nume in ("SMTP_SERVER", "SENDER_EMAIL", "SENDER_PASSWORD", "RECEIVER_EMAIL"):
+        monkeypatch.setenv(nume, "test@example.com")
+    assert notifier.send_price_alert("Masa <b>", 90.0, "DEDEMAN", URL) is True
+    text = trimise[0].get_content()
+    assert "90.00 RON" in text and URL in text
+    assert "Masa &lt;b&gt;" in text
