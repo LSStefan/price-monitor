@@ -1,0 +1,7 @@
+[Unit]
+Description=Verifica preturile si trimite alerte
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/proiecte/price-monitor
+ExecStart=%h/proiecte/price-monitor/venv/bin/python main.py verifica

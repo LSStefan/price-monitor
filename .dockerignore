@@ -1,0 +1,6 @@
+*
+!*.py
+!requirements.txt
+!stores/
+clean_db.py
+**/__pycache__/
